@@ -11,12 +11,13 @@ edge's single varying direction (only "same order"/"reversed").
 """
 
 import numpy as np
+import pytest
 
 # pylint: disable=no-name-in-module
 from yeti_iga.future.bspline import (
     BSpline, BSplineVolume, Patch, ControlPointManager, PatchAssembly,
     GlobalDOFManager, PatchDOFManager, SubdivisionRefiner, IGABasis1D,
-    Material, Elasticity3D, PatchIntegrator,
+    Material, Elasticity3D, PatchIntegrator, ConstantTraction3D, BoundaryLoadSpec3D,
 )
 
 
@@ -181,12 +182,43 @@ def test_detect_interfaces_3d_incompatible_ordering_throws():
         pass
 
 
+def _embed_and_add_stiffness(patches, law, n_dof):
+    """
+    Manually build a global stiffness matrix from each patch's own
+    integrator.integrate_stiffness(). For a patch carrying a PatchDOFManager,
+    that single-patch matrix is NOT local-CP-indexed (0..n_cp*dofs_per_cp-1)
+    -- PatchIntegrator::localTotalDofs() (PatchIntegrator.hpp) already sizes
+    and places every entry at the patch's TRUE GLOBAL dof positions, just
+    truncated to (this patch's own highest global dof + 1) rather than the
+    full assembly size. So combining several patches' matrices is a plain
+    embed-and-add of each (smaller) matrix into the top-left corner of the
+    full-size target -- NOT a scatter through local_to_global indices (that
+    would re-index already-global row/col positions as if they were local
+    ones, silently reading the wrong entries; confirmed empirically to
+    produce a matrix that is still symmetric -- so a symmetry-only check
+    would not catch it -- but numerically wrong, very different in norm from
+    the correct one). This is exactly what PatchIntegrator.assemble_stiffness()
+    does internally per patch; see test_assemble_stiffness_3d_matches_manual_sum().
+    """
+    K = np.zeros((n_dof, n_dof))
+    for patch in patches:
+        su, sv, sw = patch.tensor.components
+        basis_u = IGABasis1D.build(su, su.degree + 1)
+        basis_v = IGABasis1D.build(sv, sv.degree + 1)
+        basis_w = IGABasis1D.build(sw, sw.degree + 1)
+        integrator = PatchIntegrator(patch, basis_u, basis_v, basis_w, law)
+        K_local = integrator.integrate_stiffness().toarray()
+        sz = K_local.shape[0]
+        K[:sz, :sz] += K_local
+    return K
+
+
 def test_merged_3d_interface_dof_managers_and_stiffness():
     """
     End to end: detect + propagate-refine a 3D face interface on both of
     its varying directions, update DOF managers so the merged boundary CPs
-    get shared dofs, then assemble the stiffness matrix of each patch and
-    check the globally-scattered matrix is symmetric -- a topological/
+    get shared dofs, then assemble the stiffness matrix (embed-and-add, see
+    _embed_and_add_stiffness()) and check it's symmetric -- a topological/
     assembly-integrity patch test (not a new physics check; the
     single-patch 3D stiffness kernel itself is already validated in
     test_stiffness_3d.py).
@@ -200,23 +232,7 @@ def test_merged_3d_interface_dof_managers_and_stiffness():
 
     law = Elasticity3D(Material(E=210000.0, nu=0.3))
     n_dof = global_dof_manager.n_control_points() * 3
-    K = np.zeros((n_dof, n_dof))
-
-    for patch in (patch_left, patch_right):
-        su, sv, sw = patch.tensor.components
-        basis_u = IGABasis1D.build(su, su.degree + 1)
-        basis_v = IGABasis1D.build(sv, sv.degree + 1)
-        basis_w = IGABasis1D.build(sw, sw.degree + 1)
-        integrator = PatchIntegrator(patch, basis_u, basis_v, basis_w, law)
-        K_local = integrator.integrate_stiffness().toarray()
-
-        for a in range(patch.n_cp):
-            dofs_a = patch.dof_manager.get_global_dof_indices(a)
-            for b in range(patch.n_cp):
-                dofs_b = patch.dof_manager.get_global_dof_indices(b)
-                for ia, ga in enumerate(dofs_a):
-                    for ib, gb in enumerate(dofs_b):
-                        K[ga, gb] += K_local[3*a + ia, 3*b + ib]
+    K = _embed_and_add_stiffness((patch_left, patch_right), law, n_dof)
 
     np.testing.assert_allclose(K, K.T, atol=1e-6)
     # Merged interface CPs must carry the SAME global dofs on both patches.
@@ -230,6 +246,174 @@ def test_merged_3d_interface_dof_managers_and_stiffness():
             assert patch.dof_manager.get_global_dof_indices(local_pos) == expected
 
 
+def test_assemble_stiffness_3d_matches_manual_sum():
+    """
+    PatchIntegrator.assemble_stiffness(assembly, laws) is already validated
+    for 2D (test_multipatch_stiffness.py, against a legacy reference) but
+    had never been exercised for 3D (BSplineVolume) patches -- its generic
+    assembleGeneric() dispatch on patch ndim is existing code, but untested
+    for ndim==3 specifically. No legacy 3D reference exists (same situation
+    as the rest of this module's 3D work), so this cross-checks the
+    ready-made API against the manual embed-and-add construction
+    (_embed_and_add_stiffness()) -- two independent ways to build the same
+    global K.
+    """
+    assembly, patch_left, patch_right, global_dof_manager = _build_shared_face_assembly(
+        transpose=False, with_dofs=True)
+
+    assembly.refine_with_propagation(patch_index=0, direction=1, refine_1d_fn=_refine_1d_fn)
+    assembly.refine_with_propagation(patch_index=0, direction=2, refine_1d_fn=_refine_1d_fn)
+    assembly.update_dof_managers(global_dof_manager, dofs_per_cp=3)
+
+    law = Elasticity3D(Material(E=210000.0, nu=0.3))
+    n_dof = global_dof_manager.n_control_points() * 3
+    K_manual = _embed_and_add_stiffness((patch_left, patch_right), law, n_dof)
+
+    K_assembled = PatchIntegrator.assemble_stiffness(assembly, [law, law]).toarray()
+
+    np.testing.assert_allclose(K_assembled, K_manual, rtol=1.e-10, atol=1.e-8)
+
+
+def test_assemble_boundary_load_3d_matches_manual_sum():
+    """
+    Same cross-check as test_assemble_stiffness_3d_matches_manual_sum(), for
+    PatchIntegrator.assemble_boundary_load_3d() -- also never exercised for a
+    multi-patch 3D assembly before. Load is applied to patch_right's OUTER
+    face only (x=2, direction=0 side=1 -- side 0 is the shared interface
+    with patch_left). Like integrate_stiffness(), integrate_boundary_load_3d()
+    on a dof-manager-attached patch already returns a vector indexed by TRUE
+    global dofs (just truncated to this patch's own highest dof + 1, per
+    PatchIntegrator::localTotalDofs()) -- so the manual reference is that
+    vector embedded directly into the full-size target, not scattered
+    through a local-CP loop (every entry beyond patch_right's own truncated
+    size is exactly zero, since no other patch is loaded).
+    """
+    assembly, patch_left, patch_right, global_dof_manager = _build_shared_face_assembly(
+        transpose=False, with_dofs=True)
+
+    assembly.refine_with_propagation(patch_index=0, direction=1, refine_1d_fn=_refine_1d_fn)
+    assembly.refine_with_propagation(patch_index=0, direction=2, refine_1d_fn=_refine_1d_fn)
+    assembly.update_dof_managers(global_dof_manager, dofs_per_cp=3)
+
+    traction = ConstantTraction3D(np.array([0.0, 0.0, -500.0]))
+    n_dof = global_dof_manager.n_control_points() * 3
+
+    su, sv, sw = patch_right.tensor.components
+    basis_u = IGABasis1D.build(su, su.degree + 1)
+    basis_v = IGABasis1D.build(sv, sv.degree + 1)
+    basis_w = IGABasis1D.build(sw, sw.degree + 1)
+    law = Elasticity3D(Material(E=210000.0, nu=0.3))
+    integrator = PatchIntegrator(patch_right, basis_u, basis_v, basis_w, law)
+    F_local = np.asarray(integrator.integrate_boundary_load_3d(0, 1, traction))
+
+    F_manual = np.zeros(n_dof)
+    F_manual[:F_local.shape[0]] += F_local
+
+    assert np.linalg.norm(F_manual) > 0.0  # sanity: the load is non-trivial
+
+    spec = BoundaryLoadSpec3D(patch_index=1, direction=0, side=1, traction=traction)
+    F_assembled = PatchIntegrator.assemble_boundary_load_3d(assembly, [spec])
+
+    np.testing.assert_allclose(F_assembled, F_manual, rtol=1.e-10, atol=1.e-8)
+
+
+def test_compact_before_update_dof_managers_avoids_orphaned_dofs():
+    """
+    A real gotcha when refine_with_propagation() is called for several
+    directions on a patch with multiple interfaces (only one here, but the
+    same thing happens with more -- see the 5-cube "plus" assembly in
+    19_multipatch_3d_refinement_propagation.ipynb): the shared
+    ControlPointManager ends up with MORE control point ids than any patch
+    actually references afterwards (confirmed directly: for this fixture,
+    mgr.n_points is 73, but only 36 ids appear in the union of both patches'
+    global_indices -- 37 orphaned ids, a normal byproduct of each side's
+    independent refinement before the propagation merge step reconciles
+    them). PatchAssembly.update_dof_managers() grows the GlobalDOFManager to
+    cover EVERY id up to the highest one referenced (not the COUNT actually
+    referenced), so those orphaned ids silently get real DOF slots that no
+    patch ever contributes stiffness to -- exact zero rows/columns in the
+    assembled K, i.e. spurious zero-energy modes on top of the genuine 6
+    rigid-body ones. The global K stays symmetric and PatchIntegrator.
+    assemble_stiffness() still agrees with a manual per-patch sum (both
+    reproduce the SAME inflated, orphan-including system) -- so this is
+    invisible to a symmetry check or a self-consistency check alike, and
+    only shows up once you actually try to solve something (the resulting
+    system is singular) or, as here, count rigid body modes directly.
+
+    PatchAssembly.compact() ("reclaim memory orphaned by repeated
+    refinements of shared patches") is the documented fix -- called here
+    BEFORE update_dof_managers(), not after: update_dof_managers()'s own
+    docstring says to call it before compact() to avoid desynchronizing an
+    ALREADY-built GlobalDOFManager against ids compact() is about to change,
+    but that concern doesn't apply when no meaningful DOF assignment has
+    happened yet (only the per-patch PatchDOFManager stub every patch needs
+    from construction, see the geometry section of the notebook referenced
+    above) -- confirmed directly: compact-then-update gives exactly 6 zero
+    eigenvalues (correct), matching the fixture's elsewhere-used reference
+    patterns.
+    """
+    assembly, patch_left, patch_right, global_dof_manager = _build_shared_face_assembly(
+        transpose=False, with_dofs=True)
+
+    assembly.refine_with_propagation(patch_index=0, direction=1, refine_1d_fn=_refine_1d_fn)
+    assembly.refine_with_propagation(patch_index=0, direction=2, refine_1d_fn=_refine_1d_fn)
+
+    assembly.compact()
+    assembly.update_dof_managers(global_dof_manager, dofs_per_cp=3)
+
+    law = Elasticity3D(Material(E=210000.0, nu=0.3))
+    n_dof = global_dof_manager.n_control_points() * 3
+    K = PatchIntegrator.assemble_stiffness(assembly, [law, law]).toarray()
+
+    eigvals = np.linalg.eigvalsh(K)
+    n_near_zero = np.sum(np.abs(eigvals) < 1.e-6 * eigvals[-1])
+    assert n_near_zero == 6, (
+        f"expected exactly 6 rigid-body-mode zero eigenvalues, got {n_near_zero} "
+        f"out of {n_dof} -- orphaned control points were not reclaimed before "
+        f"DOF assignment")
+
+
+def test_assemble_stiffness_3d_raises_clean_error_without_dof_manager():
+    """
+    PatchIntegrator::localTotalDofs() (called first thing by every
+    integrate*()/assemble*() entry point, before any Gauss-loop code that
+    would otherwise dereference patch_.dof_manager itself) now raises a
+    catchable error for a patch built with no PatchDOFManager attached,
+    instead of segfaulting. This was a real, previously-hit crash:
+    PatchAssembly.update_dof_managers() only rebuilds an ALREADY-attached
+    PatchDOFManager (it skips a patch that has none -- confirmed directly
+    in PatchAssembly.hpp's `if (!patch->dof_manager) continue;`), so a
+    patch added without one stays without one forever.
+    """
+    mgr = ControlPointManager(dim=3)
+    coords = {}
+
+    def add(x, y, z):
+        key = (x, y, z)
+        if key not in coords:
+            coords[key] = mgr.add_point([x, y, z])
+        return coords[key]
+
+    def cube_ids(x0):
+        return [add(x0 + iu, iv, iw) for iw in range(2) for iv in range(2) for iu in range(2)]
+
+    kv = np.array([0., 0., 1., 1.])
+    tensor = BSplineVolume(BSpline(1, kv), BSpline(1, kv), BSpline(1, kv))
+    # Deliberately NO PatchDOFManager (the pre-fix crash trigger).
+    left = Patch(tensor, mgr, cube_ids(0.0), [2, 2, 2])
+    right = Patch(tensor, mgr, cube_ids(1.0), [2, 2, 2])
+
+    assembly = PatchAssembly()
+    assembly.add_patch(left)
+    assembly.add_patch(right)
+    assembly.detect_shared_control_points()
+    assembly.detect_interfaces()
+
+    law = Elasticity3D(Material(E=210000.0, nu=0.3))
+    with pytest.raises(ValueError, match="no PatchDOFManager attached"):
+        PatchIntegrator.assemble_stiffness(assembly, [law, law])
+
+
 if __name__ == '__main__':
     test_detect_interfaces_3d_identity()
     test_detect_interfaces_3d_transpose()
@@ -237,3 +421,7 @@ if __name__ == '__main__':
     test_refine_with_propagation_3d_both_axes_transpose()
     test_detect_interfaces_3d_incompatible_ordering_throws()
     test_merged_3d_interface_dof_managers_and_stiffness()
+    test_assemble_stiffness_3d_matches_manual_sum()
+    test_assemble_boundary_load_3d_matches_manual_sum()
+    test_compact_before_update_dof_managers_avoids_orphaned_dofs()
+    test_assemble_stiffness_3d_raises_clean_error_without_dof_manager()

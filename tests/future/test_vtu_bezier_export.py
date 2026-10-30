@@ -240,6 +240,83 @@ def test_exported_nurbs_multi_element_is_watertight(tmp_path):
     assert non_manifold.n_cells == 0
 
 
+def _build_two_box_patches_sharing_a_face():
+    """
+    Two degree-2 unit-cube patches sharing the x=1 face (left: x in [0,1],
+    right: x in [1,2]), built with the same ControlPointManager memoization
+    pattern as tests/future/test_assembly_3d.py's _build_shared_face_assembly
+    -- NOT a PatchAssembly fixture (VTU export needs no dof manager/interface
+    detection at all, just coincident control points at the shared face), so
+    building it directly here keeps this test self-contained.
+    """
+    mgr = ControlPointManager(dim=3)
+    coords = {}
+
+    def add(x, y, z):
+        key = (x, y, z)
+        if key not in coords:
+            coords[key] = mgr.add_point([x, y, z])
+        return coords[key]
+
+    def cube_ids(x0):
+        ids = []
+        for iw in range(3):
+            for iv in range(3):
+                for iu in range(3):
+                    ids.append(add(x0 + 0.5 * iu, 0.5 * iv, 0.5 * iw))
+        return ids
+
+    kv = np.array([0., 0., 0., 1., 1., 1.])
+    tensor = BSplineVolume(BSpline(2, kv), BSpline(2, kv), BSpline(2, kv))
+    left = Patch(tensor, mgr, cube_ids(0.0), [3, 3, 3])
+    right = Patch(tensor, mgr, cube_ids(1.0), [3, 3, 3])
+    return left, right
+
+
+def test_exported_multi_patch_merges_watertight(tmp_path):
+    """
+    write_bezier_patch_vtu() is strictly single-patch (its point numbering is
+    self-contained per file, see the module docstring) -- combining several
+    exported patches into one seamless render has never been exercised
+    before this test. Two adjacent patches' Bezier control points at a
+    shared face are exactly coincident in physical coordinates (both
+    evaluate the same face from the same underlying IGA control points, just
+    independently numbered per file), so pv.merge(merge_points=True) must
+    weld them into one connected mesh where the shared face becomes
+    interior -- checked here via zero non-manifold edges on the merged
+    outer surface (a real crack, e.g. from an unwelded or partially-welded
+    interface, would show up as a duplicated/overlapping surface patch
+    there) and the total surface area matching the two-cube block's true
+    exposed area (the two cubes' 12 outer faces, NOT the interface, which
+    must have disappeared).
+    """
+    pv = pytest.importorskip("pyvista")
+    left, right = _build_two_box_patches_sharing_a_face()
+
+    out_left, out_right = tmp_path / "left.vtu", tmp_path / "right.vtu"
+    write_bezier_patch_vtu(left, out_left)
+    write_bezier_patch_vtu(right, out_right)
+    mesh_left = pv.read(str(out_left))
+    mesh_right = pv.read(str(out_right))
+
+    merged = pv.merge([mesh_left, mesh_right], merge_points=True)
+    # The shared x=1 face has 9 control points (3x3 grid); welding must
+    # reduce the point count by exactly that many relative to the naive sum.
+    assert merged.n_points == mesh_left.n_points + mesh_right.n_points - 9
+
+    surf = merged.extract_surface(nonlinear_subdivision=3, algorithm=None)
+    non_manifold = surf.extract_feature_edges(
+        boundary_edges=False, feature_edges=False,
+        manifold_edges=False, non_manifold_edges=True)
+    assert non_manifold.n_cells == 0
+
+    sizes = surf.compute_cell_sizes(area=True)
+    # Two unit cubes glued face to face: a 2x1x1 block, surface area = 10
+    # (NOT 12 -- the two glued unit-square faces are interior, not exposed).
+    np.testing.assert_allclose(sizes["Area"].sum(), 10.0, atol=1.e-10)
+    np.testing.assert_allclose(surf.bounds, (0, 2, 0, 1, 0, 1))
+
+
 if __name__ == '__main__':
     import pathlib
     tmp = pathlib.Path('/tmp')
@@ -250,3 +327,4 @@ if __name__ == '__main__':
     test_exported_anisotropic_hexahedron_survives_pyvista_decomposition(tmp)
     test_exported_box_multi_element_is_watertight(tmp)
     test_exported_nurbs_multi_element_is_watertight(tmp)
+    test_exported_multi_patch_merges_watertight(tmp)
