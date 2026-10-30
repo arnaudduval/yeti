@@ -380,15 +380,15 @@ Eigen::SparseMatrix<double> PatchIntegrator::assembleGeneric(
 
         if (ndim == 2) {
             PatchIntegrator integrator(patch, bases_u.back(), bases_v.back(), laws[p]);
-            collect(integrator, tripletList);
             total_dofs = std::max(total_dofs, integrator.localTotalDofs());
+            collect(integrator, tripletList);
         } else if (ndim == 3) {
             int p_w = patch.tensor.components[2].getDegree();
             int n_w = (gauss_n > 0) ? gauss_n : p_w + 1;
             bases_w.push_back(IGABasis1D::build(patch.tensor.components[2], n_w));
             PatchIntegrator integrator(patch, bases_u.back(), bases_v.back(), bases_w.back(), laws[p]);
-            collect(integrator, tripletList);
             total_dofs = std::max(total_dofs, integrator.localTotalDofs());
+            collect(integrator, tripletList);
         } else {
             throw std::invalid_argument(
                 "PatchIntegrator::assembleGeneric: only 2D or 3D patches are supported.");
@@ -453,8 +453,8 @@ Eigen::SparseMatrix<double> PatchIntegrator::assembleOperator(
         bases_v.push_back(IGABasis1D::build(patch.tensor.components[1], n_v));
 
         PatchIntegrator integrator(patch, bases_u.back(), bases_v.back());  // no-law ctor
-        integrator.collectOperatorTriplets(*operators[p], tripletList);
         total_dofs = std::max(total_dofs, integrator.localTotalDofs());
+        integrator.collectOperatorTriplets(*operators[p], tripletList);
     }
 
     Eigen::SparseMatrix<double> result(total_dofs, total_dofs);
@@ -1353,6 +1353,10 @@ Eigen::VectorXd PatchIntegrator::computeLocalBoundaryLoadContribution3DNURBS(
 double PatchIntegrator::integrateScalarOperator(ScalarLocalOperator& op,
                                                 const Eigen::VectorXd& u_global)
 {
+    if (!patch_.dof_manager)
+        throw std::invalid_argument(
+            "PatchIntegrator::integrateScalarOperator: this patch has no PatchDOFManager "
+            "attached (needed to resolve u_global at each control point).");
     const bool rational = patch_.cp_manager->is_rational();
     const size_t dpc = patch_.dof_manager->dofs_per_control_point;
     double result = 0.0;
@@ -1430,6 +1434,10 @@ double PatchIntegrator::integrateScalarOperator3D(ScalarLocalOperator3D& op,
         throw std::logic_error(
             "PatchIntegrator::integrateScalarOperator3D: requires the 3-basis (3D solid) "
             "constructor (basis_w not set).");
+    if (!patch_.dof_manager)
+        throw std::invalid_argument(
+            "PatchIntegrator::integrateScalarOperator3D: this patch has no PatchDOFManager "
+            "attached (needed to resolve u_global at each control point).");
     const bool rational = patch_.cp_manager->is_rational();
 
     const size_t dpc = patch_.dof_manager->dofs_per_control_point;
@@ -1821,8 +1829,8 @@ Eigen::SparseMatrix<double> PatchIntegrator::assembleShellGeneric(
         bases_v.push_back(IGABasis1D::build(patch.tensor.components[1], n_v, 2));
 
         PatchIntegrator integrator(patch, bases_u.back(), bases_v.back());  // no-law ctor
-        collect(integrator, *laws[p], tripletList);
         total_dofs = std::max(total_dofs, integrator.localTotalDofs());
+        collect(integrator, *laws[p], tripletList);
     }
 
     Eigen::SparseMatrix<double> result(total_dofs, total_dofs);

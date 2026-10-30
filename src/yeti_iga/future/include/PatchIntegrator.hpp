@@ -351,16 +351,32 @@ public:
     // point, not just the last one -- global dof order need not follow
     // local position order once global_indices isn't the identity mapping,
     // e.g. for any patch that isn't the first one added to a PatchAssembly).
+    //
+    // Every single-patch integrate*() method below calls this FIRST (before
+    // any Gauss-loop code that would otherwise dereference patch_.dof_manager
+    // itself), specifically so a patch built without a PatchDOFManager fails
+    // here with a clear message instead of a null-pointer segfault deeper in
+    // the Gauss loop. This is a real, previously-hit mistake: a patch added
+    // to a PatchAssembly without one attached at construction stays without
+    // one forever -- PatchAssembly::updateDOFManagers() only rebuilds an
+    // ALREADY-attached PatchDOFManager (skips patches with none), it never
+    // attaches a first one.
     size_t localTotalDofs() const {
+        if (!patch_.dof_manager)
+            throw std::invalid_argument(
+                "PatchIntegrator: this patch has no PatchDOFManager attached. "
+                "Attach one via the Patch constructor (or PatchAssembly.update_dof_managers(), "
+                "which only rebuilds an ALREADY-attached PatchDOFManager -- it does not "
+                "create a first one for a patch that has none).");
         const auto& local_to_global = patch_.dof_manager->local_to_global_dofs;
         return *std::max_element(local_to_global.begin(), local_to_global.end()) + 1;
     }
 
     Eigen::SparseMatrix<double> integrateStiffness() {
+        size_t total_dofs = localTotalDofs();
+
         std::vector<Eigen::Triplet<double>> tripletList;
         collectTriplets(tripletList);
-
-        size_t total_dofs = localTotalDofs();
 
         Eigen::SparseMatrix<double> stiffness_matrix(total_dofs, total_dofs);
         stiffness_matrix.setFromTriplets(tripletList.begin(), tripletList.end());
@@ -371,10 +387,10 @@ public:
     // Same as integrateStiffness(), but for the consistent mass matrix
     // (requires law->material().rho > 0).
     Eigen::SparseMatrix<double> integrateMass() {
+        size_t total_dofs = localTotalDofs();
+
         std::vector<Eigen::Triplet<double>> tripletList;
         collectMassTriplets(tripletList);
-
-        size_t total_dofs = localTotalDofs();
 
         Eigen::SparseMatrix<double> mass_matrix(total_dofs, total_dofs);
         mass_matrix.setFromTriplets(tripletList.begin(), tripletList.end());
@@ -403,13 +419,14 @@ public:
     // -- construct this PatchIntegrator with the no-law constructor above,
     // and build basis_u/basis_v with deriv_order=2 (shells need curvature).
     Eigen::SparseMatrix<double> integrateShellStiffness(const KirchhoffLoveShellLaw& shell_law) {
+        size_t total_dofs = localTotalDofs();
+
         std::vector<Eigen::Triplet<double>> tripletList;
         if (patch_.cp_manager->is_rational())
             collectShellTripletsImpl<true>(shell_law, tripletList);
         else
             collectShellTripletsImpl<false>(shell_law, tripletList);
 
-        size_t total_dofs = localTotalDofs();
         Eigen::SparseMatrix<double> stiffness_matrix(total_dofs, total_dofs);
         stiffness_matrix.setFromTriplets(tripletList.begin(), tripletList.end());
         return stiffness_matrix;
@@ -419,13 +436,14 @@ public:
         if (shell_law.material().rho <= 0.0)
             throw std::invalid_argument(
                 "PatchIntegrator::integrateShellMass: material.rho must be set (> 0).");
+        size_t total_dofs = localTotalDofs();
+
         std::vector<Eigen::Triplet<double>> tripletList;
         if (patch_.cp_manager->is_rational())
             collectShellMassTripletsImpl<true>(shell_law, tripletList);
         else
             collectShellMassTripletsImpl<false>(shell_law, tripletList);
 
-        size_t total_dofs = localTotalDofs();
         Eigen::SparseMatrix<double> mass_matrix(total_dofs, total_dofs);
         mass_matrix.setFromTriplets(tripletList.begin(), tripletList.end());
         return mass_matrix;
@@ -472,10 +490,10 @@ public:
     // Same as integrateStiffness()/integrateMass(), but for a custom
     // LocalOperator over this single patch.
     Eigen::SparseMatrix<double> integrateOperator(LocalOperator& op) {
+        size_t total_dofs = localTotalDofs();
+
         std::vector<Eigen::Triplet<double>> tripletList;
         collectOperatorTriplets(op, tripletList);
-
-        size_t total_dofs = localTotalDofs();
 
         Eigen::SparseMatrix<double> result(total_dofs, total_dofs);
         result.setFromTriplets(tripletList.begin(), tripletList.end());
