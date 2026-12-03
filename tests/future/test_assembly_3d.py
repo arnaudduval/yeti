@@ -16,9 +16,11 @@ import pytest
 # pylint: disable=no-name-in-module
 from yeti_iga.future.bspline import (
     BSpline, BSplineVolume, Patch, ControlPointManager, PatchAssembly,
-    GlobalDOFManager, PatchDOFManager, SubdivisionRefiner, IGABasis1D,
+    GlobalDOFManager, PatchDOFManager, SubdivisionRefiner, HRefiner, IGABasis1D,
     Material, Elasticity3D, PatchIntegrator, ConstantTraction3D, BoundaryLoadSpec3D,
 )
+
+W0 = 1.0 / np.sqrt(2.0)
 
 
 def _refine_1d_fn(patch, direction, protected_ids):
@@ -414,6 +416,177 @@ def test_assemble_stiffness_3d_raises_clean_error_without_dof_manager():
         PatchIntegrator.assemble_stiffness(assembly, [law, law])
 
 
+def _build_rational_octant_single_c0_patch():
+    """
+    The octant-of-a-hollow-sphere NURBS geometry (test_nurbs_solid_3d.py),
+    degree (2,2,1), as ONE patch -- but with a knot inserted TWICE at u=0.5
+    (HRefiner(direction=0, knot=0.5).refine(patch), called twice with the
+    SAME value): the first call raises multiplicity 0->1 (C^1, the default
+    "smooth" h-refinement), the second raises it 1->2 (= the degree), which
+    drops continuity to C^0 there -- position-continuous but with an
+    independent tangent on each side, EXACTLY the continuity a genuine
+    2-patch interface has (two patches glued only by a shared boundary
+    control point, not by any smoothness-enforcing shared neighbor).
+
+    This is the key trick behind
+    test_multipatch_nurbs_3d_matches_single_c0_patch() below: a single
+    patch with a full-multiplicity interior knot and a 2-patch assembly
+    split at that same knot represent the IDENTICAL function space (same
+    physical geometry, same continuity everywhere) -- not just a similar
+    discretization -- so their stiffness matrices must match exactly, not
+    just approximately. Returns the refined (30-control-point) patch,
+    geometry only (no dof manager).
+    """
+    def profile(R):
+        return [(0.0, R, 1.0), (R, R, W0), (R, 0.0, 1.0)]
+    rot = [(1.0, 0.0, 1.0), (1.0, 1.0, W0), (0.0, 1.0, 1.0)]
+
+    mgr = ControlPointManager(dim=3)
+    n_cp = 3 * 3 * 2
+    for radius in (1.0, 2.0):
+        prof = profile(radius)
+        for iv in range(3):
+            rx, ry, wv = rot[iv]
+            for iu in range(3):
+                x_p, z_p, wu = prof[iu]
+                mgr.add_point([x_p * rx, x_p * ry, z_p], w=wu * wv)
+
+    su = BSpline(2, np.array([0., 0., 0., 1., 1., 1.]))
+    sv = BSpline(2, np.array([0., 0., 0., 1., 1., 1.]))
+    sw = BSpline(1, np.array([0., 0., 1., 1.]))
+    patch = Patch(BSplineVolume(su, sv, sw), mgr, list(range(n_cp)), [3, 3, 2])
+
+    HRefiner(direction=0, knot=0.5).refine(patch)
+    HRefiner(direction=0, knot=0.5).refine(patch)
+    return patch
+
+
+def _split_c0_patch_in_two(patch_c0):
+    """
+    Build a 2-patch PatchAssembly representing the EXACT same geometry/
+    weights as `patch_c0` (a single C^0-at-u=0.5 patch from
+    _build_rational_octant_single_c0_patch()), by literally copying its own
+    (u-fastest) control points/weights into a fresh, shared
+    ControlPointManager and partitioning them by u-index: iu in [0, p_u] for
+    the "left" half-patch, iu in [p_u, 2*p_u] for "right" -- iu=p_u (the
+    control point exactly AT the C^0 knot) is reused by both, becoming the
+    shared boundary control point PatchAssembly.detect_interfaces() finds.
+    Each half is degree (p_u, p_v, p_w), a single Bezier element in u (its
+    own local knot vector [0]*(p_u+1)+[1]*(p_u+1) -- patches never need to
+    share a parametrization, only matching physical geometry).
+
+    Crucially, this new ControlPointManager's global ids are assigned in
+    the SAME order (hence the SAME values) as `patch_c0`'s own flat
+    u-fastest index -- so a GlobalDOFManager built the same way for both
+    representations gives IDENTICAL dof numbering, letting
+    test_multipatch_nurbs_3d_matches_single_c0_patch() compare the two
+    assembled systems directly, with no permutation.
+    """
+    nu, nv, nw = patch_c0.local_shape
+    pu, pv_, pw = (s.degree for s in patch_c0.tensor.components)
+    assert nu == 2 * pu + 1
+
+    def flat(iu, iv, iw):
+        return iu + iv * nu + iw * nu * nv
+
+    mgr = ControlPointManager(dim=3)
+    weights = patch_c0.cp_manager.weights_view()[patch_c0.global_indices]
+    for i in range(patch_c0.n_cp):
+        mgr.add_point(list(patch_c0.control_point(i)), w=float(weights[i]))
+
+    left_ids, right_ids = [], []
+    for iw in range(nw):
+        for iv in range(nv):
+            for iu in range(pu + 1):
+                left_ids.append(flat(iu, iv, iw))
+    for iw in range(nw):
+        for iv in range(nv):
+            for iu in range(pu, 2 * pu + 1):
+                right_ids.append(flat(iu, iv, iw))
+
+    kv_single = np.array([0.] * (pu + 1) + [1.] * (pu + 1))
+    kv_v = np.array([0., 0., 0., 1., 1., 1.])
+    kv_w = np.array([0., 0., 1., 1.])
+    tensor_half = BSplineVolume(BSpline(pu, kv_single), BSpline(pv_, kv_v), BSpline(pw, kv_w))
+
+    left = Patch(tensor_half, mgr, left_ids, [pu + 1, nv, nw])
+    right = Patch(tensor_half, mgr, right_ids, [pu + 1, nv, nw])
+
+    assembly = PatchAssembly()
+    assembly.add_patch(left)
+    assembly.add_patch(right)
+    assembly.detect_shared_control_points()
+    assembly.detect_interfaces()
+    return assembly, left, right
+
+
+def test_multipatch_nurbs_3d_matches_single_c0_patch():
+    """
+    The NURBS 3D kernels (test_nurbs_solid_3d.py) and the 3D multi-patch
+    assembly API (assemble_stiffness()/assemble_boundary_load_3d(), this
+    file) were each validated separately with B-spline-only multi-patch
+    fixtures or NURBS-but-single-patch fixtures -- never together. This is
+    the first direct check that a multi-patch assembly with a genuinely
+    RATIONAL (NURBS) interface -- shared control points carrying weight
+    != 1 -- assembles correctly for linear elasticity.
+
+    Comparing against an independently-built reference (e.g. a different
+    NURBS solid solved by hand) would only show approximate agreement
+    (different discretizations). Instead, _build_rational_octant_single_c0_patch()
+    builds a SINGLE patch with a full-multiplicity (C^0) interior knot, and
+    _split_c0_patch_in_two() splits it into two patches at that exact same
+    knot -- both represent the IDENTICAL function space, so
+    assemble_stiffness()/assemble_boundary_load_3d() on the 2-patch
+    assembly must reproduce the single patch's integrate_stiffness()/
+    integrate_boundary_load_3d() EXACTLY (to floating-point noise), not
+    just approximately -- confirmed directly with no dof permutation
+    needed (both representations are built with identical global cp id
+    numbering, see _split_c0_patch_in_two()'s docstring).
+    """
+    patch_c0 = _build_rational_octant_single_c0_patch()
+    assembly, left, right = _split_c0_patch_in_two(patch_c0)
+
+    n_cp = patch_c0.n_cp
+    assert left.n_cp + right.n_cp - len(assembly.get_shared_control_points_map()) == n_cp
+
+    gdm_ref = GlobalDOFManager([3] * n_cp)
+    pdm_ref = PatchDOFManager(3, list(range(n_cp)), gdm_ref)
+    patch_ref = Patch(patch_c0.tensor, patch_c0.cp_manager,
+                       list(patch_c0.global_indices), list(patch_c0.local_shape), pdm_ref)
+
+    gdm_assembly = GlobalDOFManager([3] * n_cp)
+    left = Patch(left.tensor, left.cp_manager, list(left.global_indices), list(left.local_shape),
+                 PatchDOFManager(3, list(left.global_indices), gdm_assembly))
+    right = Patch(right.tensor, right.cp_manager, list(right.global_indices), list(right.local_shape),
+                  PatchDOFManager(3, list(right.global_indices), gdm_assembly))
+    assembly = PatchAssembly()
+    assembly.add_patch(left)
+    assembly.add_patch(right)
+    assembly.detect_shared_control_points()
+    assembly.detect_interfaces()
+
+    law = Elasticity3D(Material(E=210000.0, nu=0.3))
+    su_r, sv_r, sw_r = patch_ref.tensor.components
+    basis_u = IGABasis1D.build(su_r, su_r.degree + 1)
+    basis_v = IGABasis1D.build(sv_r, sv_r.degree + 1)
+    basis_w = IGABasis1D.build(sw_r, sw_r.degree + 1)
+    integrator_ref = PatchIntegrator(patch_ref, basis_u, basis_v, basis_w, law)
+
+    K_ref = integrator_ref.integrate_stiffness()
+    K_2patch = PatchIntegrator.assemble_stiffness(assembly, [law, law])
+    np.testing.assert_allclose(K_2patch.toarray(), K_ref.toarray(), rtol=1.e-10, atol=1.e-8)
+
+    # Boundary load on the outer face (u=1 for the reference patch, the
+    # "right" sub-patch's own outer face, direction=0 side=1 for both --
+    # side 0 of "right" is the shared C0 interface).
+    traction = ConstantTraction3D(np.array([0.0, 0.0, -500.0]))
+    F_ref = np.asarray(integrator_ref.integrate_boundary_load_3d(0, 1, traction))
+    spec = BoundaryLoadSpec3D(patch_index=1, direction=0, side=1, traction=traction)
+    F_2patch = np.asarray(PatchIntegrator.assemble_boundary_load_3d(assembly, [spec]))
+    np.testing.assert_allclose(F_2patch, F_ref, rtol=1.e-10, atol=1.e-8)
+    assert np.linalg.norm(F_ref) > 0.0  # sanity: the load is non-trivial
+
+
 if __name__ == '__main__':
     test_detect_interfaces_3d_identity()
     test_detect_interfaces_3d_transpose()
@@ -425,3 +598,4 @@ if __name__ == '__main__':
     test_assemble_boundary_load_3d_matches_manual_sum()
     test_compact_before_update_dof_managers_avoids_orphaned_dofs()
     test_assemble_stiffness_3d_raises_clean_error_without_dof_manager()
+    test_multipatch_nurbs_3d_matches_single_c0_patch()
